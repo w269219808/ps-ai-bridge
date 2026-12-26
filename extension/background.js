@@ -2,11 +2,37 @@ const BRIDGE_URL = "http://127.0.0.1:19888";
 let lastHandledId = null;
 let handling = false;
 let es = null;
-
+const ALLOWED_HOSTS = [
+  "doubao.com",
+  "chatgpt.com",
+  "openai.com",
+  "gemini.google.com",
+  "create.qianwen.com",
+  "127.0.0.1:7860", // 本地 SD WebUI，可按需加
+];
 async function getActiveTab() {
-  const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  return tabs[0] || null;
+  const isInternal = (url) =>
+    /^(chrome|edge|about|devtools|view-source|chrome-extension|moz-extension):/i.test(url || "");
+
+  // 1. 优先拿最后聚焦窗口的活动标签
+  const [focused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const focusedUrl = focused?.url || focused?.pendingUrl || "";
+  if (focused?.id && !isInternal(focusedUrl)) {
+    return focused;
+  }
+
+  // 2. 如果是 chrome:// 或拿不到，就从所有窗口的 active 标签里挑最近访问的非内部页
+  const allActive = await chrome.tabs.query({ active: true });
+  const candidates = allActive
+    .filter((t) => {
+      const u = t.url || t.pendingUrl || "";
+      return t.id && !isInternal(u);
+    })
+    .sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+
+  return candidates[0] || null;
 }
+
 
 async function ackJob(id, ok, error = null) {
   try {
@@ -25,9 +51,23 @@ async function dispatchJob(job) {
 
   try {
     const tab = await getActiveTab();
-    if (!tab?.id) throw new Error("找不到当前活动标签页");
-    if (/^chrome(|-extension):\/\//.test(tab.url || "")) {
-      throw new Error("当前标签页是浏览器内部页面");
+    
+    if (!tab?.id) {
+      console.warn("[bridge] 没有可用的非内部页标签，跳过本次任务");
+      return; // 不 ack，等下一次
+    }
+    let host = "";
+    try {
+      host = new URL(tab.url).host;
+    } catch (_) {
+      console.warn("[bridge] URL 解析失败，跳过:", tab.url);
+      return;
+    }
+
+    const allowed = ALLOWED_HOSTS.some(h => host === h || host.endsWith("." + h));
+    if (!allowed) {
+      console.warn("[bridge] 非目标站点，跳过:", tab.url);
+      return;
     }
 
     const cfg = await chrome.storage.local.get({
