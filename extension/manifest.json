@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "PS AI Bridge Filler",
+  "version": "0.1.0",
+  "permissions": ["storage", "activeTab", "scripting", "alarms"],
+  "host_permissions": ["http://127.0.0.1:19888/*", "<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  }
+
+}

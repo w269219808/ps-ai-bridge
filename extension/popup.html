@@ -1,0 +1,47 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { width: 280px; font-family: system-ui, sans-serif; padding: 12px; font-size: 12px; }
+    label { display: block; margin-top: 8px; color: #444; }
+    input[type="text"] { width: 100%; box-sizing: border-box; padding: 6px; margin-top: 4px; }
+    button { margin-top: 10px; width: 100%; padding: 8px; cursor: pointer; }
+    .status { margin-top: 8px; color: #0a7; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <b>PS AI Bridge 设置</b>
+  <label>文件框选择器
+    <input id="fileSelector" type="text" />
+  </label>
+  <label>提示词框选择器
+    <input id="promptSelector" type="text" />
+  </label>
+  <label><input id="autoSubmit" type="checkbox" /> 填入后尝试回车提交</label>
+  <button id="save">保存配置</button>
+  <div class="status" id="status"></div>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    chrome.storage.local.get({
+      fileSelector: 'input[type="file"]',
+      promptSelector: 'textarea, div[contenteditable="true"]',
+      autoSubmit: false,
+      lastStatus: '等待任务...',
+      lastTime: ''
+    }, (cfg) => {
+      $('fileSelector').value = cfg.fileSelector;
+      $('promptSelector').value = cfg.promptSelector;
+      $('autoSubmit').checked = cfg.autoSubmit;
+      $('status').textContent = `${cfg.lastStatus} ${cfg.lastTime}`;
+    });
+    $('save').onclick = () => {
+      chrome.storage.local.set({
+        fileSelector: $('fileSelector').value.trim() || 'input[type="file"]',
+        promptSelector: $('promptSelector').value.trim() || 'textarea, div[contenteditable="true"]',
+        autoSubmit: $('autoSubmit').checked
+      }, () => { $('status').textContent = '已保存'; });
+    };
+  </script>
+</body>
+</html>

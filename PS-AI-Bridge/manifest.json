@@ -1,0 +1,27 @@
+{
+  "id": "com.local.psaibridge",
+  "name": "PS AI Bridge",
+  "version": "1.0.0",
+  "main": "index.html",
+  "manifestVersion": 6,
+  "host": {
+    "app": "PS",
+    "minVersion": "25.0.0"
+  },
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "main",
+      "label": {
+        "default": "AI Bridge"
+      },
+      "minimumSize": { "width": 220, "height": 260 },
+      "maximumSize": { "width": 500, "height": 750 },
+      "preferredDockedSize": { "width": 280, "height": 420 },
+      "preferredFloatingSize": { "width": 280, "height": 420 }
+    }
+  ],
+  "network": {
+    "domains": ["all"]
+  }
+}
