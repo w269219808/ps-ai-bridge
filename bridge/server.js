@@ -38,7 +38,7 @@ function enqueueBridgeJob(payload) {
   };
   latestJob = job;
   jobs.set(id, job);
-  broadcastJob(job); // 入队即推送
+  broadcastJob(job);
   return job;
 }
 
@@ -64,6 +64,15 @@ function readJsonBody(req) {
   });
 }
 
+function mimeFromName(name) {
+  const ext = path.extname(name).toLowerCase();
+  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+  if (ext === ".gif") return "image/gif";
+  if (ext === ".webp") return "image/webp";
+  if (ext === ".bmp") return "image/bmp";
+  return "image/png";
+}
+
 const server = http.createServer(async (req, res) => {
   setCors(res);
   if (req.method === "OPTIONS") {
@@ -83,7 +92,6 @@ const server = http.createServer(async (req, res) => {
       "X-Accel-Buffering": "no"
     });
     res.write("retry: 1500\n\n");
-    // 连接建立时如果已有 pending 任务，立即补发一次
     if (latestJob && latestJob.status === "pending") {
       res.write(`event: job\ndata: ${JSON.stringify({ job: latestJob })}\n\n`);
     }
@@ -98,6 +106,22 @@ const server = http.createServer(async (req, res) => {
       sseClients.delete(res);
     });
     return;
+  }
+
+  // ===== 图片字节流端点（替代 base64）=====
+  if (req.method === "GET" && urlPath.startsWith("/image/")) {
+    const name = path.basename(decodeURIComponent(urlPath.slice("/image/".length)));
+    const imgPath = path.join(INBOX_DIR, name);
+    if (!fs.existsSync(imgPath)) {
+      res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+      return res.end(JSON.stringify({ ok: false, error: "image not found" }));
+    }
+    res.writeHead(200, {
+      "Content-Type": mimeFromName(name),
+      "Cache-Control": "no-store",
+      "Content-Length": fs.statSync(imgPath).size
+    });
+    return fs.createReadStream(imgPath).pipe(res);
   }
 
   if (req.method === "GET" && urlPath === "/latest") {
@@ -124,6 +148,15 @@ const server = http.createServer(async (req, res) => {
       if (job) {
         job.status = body.status || (body.ok === false ? "error" : "done");
         if (body.error) job.error = body.error;
+
+        // ack 成功后再删图片，此时扩展已消费完
+        if (body.ok !== false && Array.isArray(job.images)) {
+          for (const im of job.images) {
+            if (im.localPath) {
+              try { fs.unlinkSync(im.localPath); } catch (_) {}
+            }
+          }
+        }
       }
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       return res.end(JSON.stringify({ ok: true }));
@@ -150,14 +183,23 @@ function tryConsumeJob(jsonPath) {
 
       const images = (meta.images || [])
         .map((img) => {
-          if (img.base64) return img;
-          const imgPath = path.join(INBOX_DIR, path.basename(img.file || ""));
-          if (!fs.existsSync(imgPath)) return null;
-          const b64 = fs.readFileSync(imgPath).toString("base64");
-          try { fs.unlinkSync(imgPath); } catch (_) {}
+          // 明确不支持 base64，收到就忽略
+          if (img.base64) {
+            console.warn("[inbox] 收到 base64 图片，已忽略:", img.name);
+            return null;
+          }
+          const fileName = path.basename(img.file || "");
+          if (!fileName) return null;
+          const imgPath = path.join(INBOX_DIR, fileName);
+          if (!fs.existsSync(imgPath)) {
+            console.warn("[inbox] 图片文件不存在:", imgPath);
+            return null;
+          }
           return {
-            name: img.name || path.basename(imgPath),
-            base64: `data:image/png;base64,${b64}`
+            name: img.name || fileName,
+            file: fileName,
+            localPath: imgPath,
+            url: `http://${HOST}:${PORT}/image/${encodeURIComponent(fileName)}`
           };
         })
         .filter(Boolean);
@@ -168,8 +210,9 @@ function tryConsumeJob(jsonPath) {
         images
       });
 
+      // 只删 json，图片等 /ack 后再删
       try { fs.unlinkSync(jsonPath); } catch (_) {}
-      console.log("[inbox] 已入队:", job.id);
+      console.log("[inbox] 已入队:", job.id, "图片数:", images.length);
     } catch (err) {
       console.error("[inbox] 处理失败:", base, err.message);
     } finally {

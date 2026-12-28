@@ -1,11 +1,9 @@
 const { app, core, imaging } = require("photoshop");
 const uxp = require("uxp");
 const fs = uxp.storage.localFileSystem;
-
 const $ = (id) => document.getElementById(id);
 
 let inboxFolderCache = null;
-let currentBase64 = null;
 let currentWidth = 0;
 let currentHeight = 0;
 
@@ -55,22 +53,12 @@ function getInboxFolder() {
   return inboxFolderCache;
 }
 
-function arrayBufferToBase64(buffer) {
-  const bytes = new Uint8Array(buffer);
-  let binary = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
-}
-
 /**
- * 用 Imaging API 读取当前文档选区（若无选区则读整张文档）的像素，
- * 完全不创建临时文档，因此画布不会闪烁。
- * 返回 PNG 的 base64 字符串。
+ * 读取选区，直接返回PNG二进制ArrayBuffer，不生成base64字符串
+ * 没有选区则读取整张文档；不新建临时文档，画布无闪烁
+ * @returns {Promise<{buffer:ArrayBuffer,width:number,height:number}>}
  */
-async function readSelectionAsPngBase64() {
+async function readSelectionAsPngBuffer() {
   const doc = app.activeDocument;
   if (!doc) throw new Error("请先打开一张图片");
 
@@ -78,7 +66,6 @@ async function readSelectionAsPngBase64() {
     const docWidth = Math.round(doc.width);
     const docHeight = Math.round(doc.height);
 
-    // 1. 获取选区边界
     let bounds;
     const sel = doc.selection;
     if (sel && sel.bounds) {
@@ -95,11 +82,8 @@ async function readSelectionAsPngBase64() {
 
     const width = bounds.right - bounds.left;
     const height = bounds.bottom - bounds.top;
-    if (width <= 0 || height <= 0) {
-      throw new Error("选区为空");
-    }
+    if (width <= 0 || height <= 0) throw new Error("选区为空");
 
-    // 2. 按选区读取像素（RGBA）
     const pixelRes = await imaging.getPixels({
       documentID: doc.id,
       sourceBounds: bounds,
@@ -109,10 +93,9 @@ async function readSelectionAsPngBase64() {
     });
 
     const imageData = pixelRes.imageData;
-    const components = imageData.components; // 4 = RGBA
+    const components = imageData.components;
     const raw = await imageData.getData({ chunky: true });
 
-    // 3. 转成 ImageData 并编码为 PNG base64
     const tempData = await imaging.createImageDataFromBuffer(raw, {
       width,
       height,
@@ -120,23 +103,32 @@ async function readSelectionAsPngBase64() {
       colorSpace: "RGB"
     });
 
-    const base64 = await imaging.encodeImageData({
+    // base64:false → 返回PNG原始二进制数组，不再输出base64字符串
+    const pngBuffer = await imaging.encodeImageData({
       imageData: tempData,
-      base64: true
+      base64: false
     });
 
     imageData.dispose();
     tempData.dispose();
 
-    return { base64, width, height };
+    return { buffer: pngBuffer, width, height };
   }, { commandName: "Read Selection Pixels" });
 }
 
-function showPreview(base64) {
+/** UI预览用：二进制buffer转blob预览，仅面板显示，不写磁盘 */
+function bufferToDataUrl(buf) {
+  const bytes = new Uint8Array(buf);
+  const blob = new Blob([bytes], { type: "image/png" });
+  return URL.createObjectURL(blob);
+}
+
+function showPreview(buffer) {
   const img = $("previewImg");
   const hint = $("previewHint");
   if (!img || !hint) return;
-  img.src = "data:image/png;base64," + base64;
+  if (img.src.startsWith("blob:")) URL.revokeObjectURL(img.src);
+  img.src = bufferToDataUrl(buffer);
   img.style.display = "block";
   hint.style.display = "none";
 }
@@ -144,30 +136,37 @@ function showPreview(base64) {
 async function onSend() {
   try {
     const inbox = getInboxFolder();
-
     setStatus("正在读取选区像素...");
-    const { base64, width, height } = await readSelectionAsPngBase64();
 
-    currentBase64 = base64;
+    const { buffer, width, height } = await readSelectionAsPngBuffer();
     currentWidth = width;
     currentHeight = height;
-    showPreview(base64);
 
+    showPreview(buffer);
     setStatus("正在写入 inbox...");
+
     const stamp = Date.now();
-    const imgName = `ps_selection_${stamp}.png`;
-    const jsonName = `job_${stamp}.json`;
+    const imgRealName = `ps_selection_${stamp}.png`;
+    const jsonRealName = `job_${stamp}.json`;
+    const imgTmpName = imgRealName + ".tmp";
+    const jsonTmpName = jsonRealName + ".tmp";
 
-    const imgEntry = await inbox.createFile(imgName, { overwrite: true });
-    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-    await imgEntry.write(bytes.buffer, { format: uxp.storage.formats.binary });
+    // 第一步：写入图片临时文件 *.png.tmp
+    const imgTmpEntry = await inbox.createFile(imgTmpName, { overwrite: true });
+    await imgTmpEntry.write(buffer, { format: uxp.storage.formats.binary });
 
-    const jobEntry = await inbox.createFile(jsonName, { overwrite: true });
-    await jobEntry.write(JSON.stringify({
+    // 第二步：写入json临时文件 *.json.tmp
+    const jobTmpEntry = await inbox.createFile(jsonTmpName, { overwrite: true });
+    const jobJson = JSON.stringify({
       prompt: ($("prompt") && $("prompt").value || "").trim(),
       autoSubmit: Boolean($("autoSubmit") && $("autoSubmit").checked),
-      images: [{ name: "ps_selection.png", file: imgName }]
-    }), { format: uxp.storage.formats.utf8 });
+      images: [{ name: "ps_selection.png", file: imgRealName }]
+    });
+    await jobTmpEntry.write(jobJson, { format: uxp.storage.formats.utf8 });
+
+    // ✅全部写完，原子重命名去掉.tmp后缀，中转服务只会看到完整文件
+    await imgTmpEntry.rename(imgRealName);
+    await jobTmpEntry.rename(jsonRealName);
 
     setStatus(`已写入 inbox ✓ (${new Date().toLocaleTimeString()})`);
   } catch (err) {
@@ -178,18 +177,13 @@ async function onSend() {
 document.addEventListener("DOMContentLoaded", () => {
   const pickBtn = $("pickFolderBtn");
   const sendBtn = $("sendBtn");
-
-  if (pickBtn) {
-    pickBtn.addEventListener("click", pickInboxFolder);
-  }
-
+  if (pickBtn) pickBtn.addEventListener("click", pickInboxFolder);
   if (!sendBtn) {
     setStatus("找不到 #sendBtn", true);
     return;
   }
   sendBtn.addEventListener("click", onSend);
 
-  // 预设提示词按钮
   document.querySelectorAll(".presets button").forEach((btn) => {
     btn.addEventListener("click", () => {
       const ta = $("prompt");
@@ -198,16 +192,13 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 });
 
-
 document.addEventListener("DOMContentLoaded", () => {
   const pickBtn = $("pickFolderBtn");
   const sendBtn = $("sendBtn");
   const preset = $("presetSelect");
   const promptEl = $("prompt");
-
   if (pickBtn) pickBtn.addEventListener("click", pickInboxFolder);
   if (sendBtn) sendBtn.addEventListener("click", onSend);
-
   if (preset && promptEl) {
     preset.addEventListener("change", () => {
       const v = preset.value;

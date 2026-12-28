@@ -8,20 +8,19 @@ const ALLOWED_HOSTS = [
   "openai.com",
   "gemini.google.com",
   "create.qianwen.com",
-  "127.0.0.1:7860", // 本地 SD WebUI，可按需加
+  "127.0.0.1:7860",
 ];
+
 async function getActiveTab() {
   const isInternal = (url) =>
     /^(chrome|edge|about|devtools|view-source|chrome-extension|moz-extension):/i.test(url || "");
 
-  // 1. 优先拿最后聚焦窗口的活动标签
   const [focused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   const focusedUrl = focused?.url || focused?.pendingUrl || "";
   if (focused?.id && !isInternal(focusedUrl)) {
     return focused;
   }
 
-  // 2. 如果是 chrome:// 或拿不到，就从所有窗口的 active 标签里挑最近访问的非内部页
   const allActive = await chrome.tabs.query({ active: true });
   const candidates = allActive
     .filter((t) => {
@@ -33,7 +32,6 @@ async function getActiveTab() {
   return candidates[0] || null;
 }
 
-
 async function ackJob(id, ok, error = null) {
   try {
     await fetch(`${BRIDGE_URL}/ack`, {
@@ -44,6 +42,25 @@ async function ackJob(id, ok, error = null) {
   } catch (_) {}
 }
 
+function blobToDataURL(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function fetchImageAsBase64(img) {
+  if (img.base64) return img.base64;
+  const url = img.url || (img.file ? `${BRIDGE_URL}/image/${encodeURIComponent(img.file)}` : null);
+  if (!url) throw new Error("no url/file for image");
+  const r = await fetch(url, { cache: "no-store" });
+  if (!r.ok) throw new Error(`image fetch ${r.status}`);
+  const blob = await r.blob();
+  return await blobToDataURL(blob);
+}
+
 async function dispatchJob(job) {
   if (!job || job.status !== "pending" || job.id === lastHandledId || handling) return;
   handling = true;
@@ -51,10 +68,9 @@ async function dispatchJob(job) {
 
   try {
     const tab = await getActiveTab();
-    
     if (!tab?.id) {
       console.warn("[bridge] 没有可用的非内部页标签，跳过本次任务");
-      return; // 不 ack，等下一次
+      return;
     }
     let host = "";
     try {
@@ -76,10 +92,23 @@ async function dispatchJob(job) {
       autoSubmit: false,
     });
 
+    // 在 background 里把图片拉成 base64，注入函数不碰网络
+    const imagesWithB64 = [];
+    for (const img of (job.images || [])) {
+      try {
+        const b64 = await fetchImageAsBase64(img);
+        imagesWithB64.push({ name: img.name || img.file || "image.png", base64: b64 });
+      } catch (e) {
+        console.warn("[bridge] 图片获取失败，跳过:", img, e.message);
+      }
+    }
+
+    const jobForInject = { ...job, images: imagesWithB64 };
+
     const [{ result }] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       func: injectIntoPage,
-      args: [job, cfg],
+      args: [jobForInject, cfg],
     });
 
     const ok = Boolean(result?.ok);
@@ -87,7 +116,7 @@ async function dispatchJob(job) {
 
     lastHandledId = job.id;
     await chrome.storage.local.set({
-      lastStatus: ok ? `已填入 (${job.images?.length || 0} 图)` : `失败: ${err}`,
+      lastStatus: ok ? `已填入 (${jobForInject.images.length} 图)` : `失败: ${err}`,
       lastTime: new Date().toLocaleTimeString(),
     });
 
@@ -195,7 +224,6 @@ function connectSSE() {
   });
 }
 
-// 低频兜底，防止 SSE 极端情况下漏消息
 async function fallbackPoll() {
   try {
     const r = await fetch(`${BRIDGE_URL}/latest`, { cache: "no-store" });
