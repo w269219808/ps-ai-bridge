@@ -45,7 +45,7 @@ function setJobState(job, status, { message, error, detail } = {}) {
   job.updatedAt = new Date().toISOString();
   if (message !== undefined) job.message = message;
   if (error !== undefined) job.error = error;
-  if (detail !== undefined) job.detail = detail;
+  if (detail !== undefined) job.detail = { ...(job.detail || {}), ...detail };
   broadcastJob(job);
   console.log(`[job] ${job.id} -> ${status}${message ? " | " + message : ""}`);
 }
@@ -322,6 +322,7 @@ const server = http.createServer(async (req, res) => {
         setJobState(job, status, {
           message: body.message || (body.ok === false ? "扩展处理失败" : "已填入页面"),
           error: body.error || null,
+          detail: body.detail || undefined,
         });
 
         // ack 成功后再删图片，此时扩展已消费完

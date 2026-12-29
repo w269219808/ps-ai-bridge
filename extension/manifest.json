@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "PS AI Bridge Filler",
-  "version": "0.1.0",
-  "permissions": ["storage", "tabs", "scripting", "alarms"],
+  "version": "0.2.6",
+  "permissions": ["storage", "tabs", "scripting", "alarms", "debugger"],
   "host_permissions": ["http://127.0.0.1:19888/*", "https://*.byteimg.com/*","https://*.aliyuncs.com/*","<all_urls>"],
   "background": {
     "service_worker": "background.js"

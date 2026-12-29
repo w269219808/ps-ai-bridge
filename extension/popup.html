@@ -12,6 +12,7 @@
 </head>
 <body>
   <b>PS AI Bridge 设置</b>
+  <div class="status" id="version"></div>
   <label>文件框选择器
     <input id="fileSelector" type="text" />
   </label>
@@ -20,9 +21,11 @@
   </label>
   <label><input id="autoSubmit" type="checkbox" /> 填入后尝试回车提交</label>
   <button id="save">保存配置</button>
+  <button id="resume">恢复监听最近任务（Gemini / ChatGPT）</button>
   <div class="status" id="status"></div>
   <script>
     const $ = (id) => document.getElementById(id);
+    $('version').textContent = `当前扩展版本 v${chrome.runtime.getManifest().version}`;
     chrome.storage.local.get({
       fileSelector: 'input[type="file"]',
       promptSelector: 'textarea, div[contenteditable="true"]',
@@ -35,12 +38,32 @@
       $('autoSubmit').checked = cfg.autoSubmit;
       $('status').textContent = `${cfg.lastStatus} ${cfg.lastTime}`;
     });
+    async function refreshLatest() {
+      try {
+        const r = await fetch('http://127.0.0.1:19888/latest', { cache: 'no-store' });
+        const data = await r.json();
+        if (data.job) $('status').textContent = `中转任务 ${data.job.id}: ${data.job.status} · ${data.job.message || ''}`;
+        else $('status').textContent = '中转服务正常，暂无任务';
+      } catch (e) {
+        $('status').textContent = '无法连接中转服务: ' + e.message;
+      }
+    }
+    refreshLatest();
     $('save').onclick = () => {
       chrome.storage.local.set({
         fileSelector: $('fileSelector').value.trim() || 'input[type="file"]',
         promptSelector: $('promptSelector').value.trim() || 'textarea, div[contenteditable="true"]',
         autoSubmit: $('autoSubmit').checked
       }, () => { $('status').textContent = '已保存'; });
+    };
+    $('resume').onclick = () => {
+      $('status').textContent = '正在请求恢复监听…';
+      chrome.runtime.sendMessage({ type: 'resume_latest' }, (res) => {
+        const err = chrome.runtime.lastError;
+        if (err) $('status').textContent = '恢复失败: ' + err.message;
+        else $('status').textContent = res?.message || '恢复请求已发送，请保持 Gemini 标签页激活';
+        setTimeout(refreshLatest, 1500);
+      });
     };
   </script>
 </body>
