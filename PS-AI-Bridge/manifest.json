@@ -1,7 +1,7 @@
 {
   "id": "com.local.psaibridge",
   "name": "PS AI Bridge",
-  "version": "1.0.0",
+  "version": "1.1.5",
   "main": "index.html",
   "manifestVersion": 6,
   "host": {
@@ -21,7 +21,11 @@
       "preferredFloatingSize": { "width": 280, "height": 420 }
     }
   ],
-  "network": {
-    "domains": ["all"]
+  "requiredPermissions": {
+    "network": {
+      "domains": [
+        "http://localhost:19888"
+      ]
+    }
   }
 }

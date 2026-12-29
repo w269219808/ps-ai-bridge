@@ -1,11 +1,15 @@
-const { app, core, imaging } = require("photoshop");
+const { app, core, imaging, action } = require("photoshop");
 const uxp = require("uxp");
 const fs = uxp.storage.localFileSystem;
 const $ = (id) => document.getElementById(id);
 
+// 必须与 manifest.json 中 requiredPermissions.network.domains 完全一致；UXP 6 不匹配 127.0.0.1。
+const BRIDGE_URL = "http://localhost:19888";
 let inboxFolderCache = null;
 let currentWidth = 0;
 let currentHeight = 0;
+let receiveToken = 0;
+let sending = false;
 
 function setStatus(msg, isErr = false) {
   const el = $("status");
@@ -117,23 +121,208 @@ async function readSelectionAsPngBuffer() {
 }
 
 /** UI预览用：二进制buffer转blob预览，仅面板显示，不写磁盘 */
-function bufferToDataUrl(buf) {
+function bufferToDataUrl(buf, mime = "image/png") {
   const bytes = new Uint8Array(buf);
-  const blob = new Blob([bytes], { type: "image/png" });
+  const blob = new Blob([bytes], { type: mime || "image/png" });
   return URL.createObjectURL(blob);
+}
+
+function revokePreviewUrl(img) {
+  // UXP 的 <img> 在首次赋值前 src 可能是 null，不能直接调用 startsWith。
+  const current = img && typeof img.src === "string" ? img.src : "";
+  if (current.startsWith("blob:")) URL.revokeObjectURL(current);
 }
 
 function showPreview(buffer) {
   const img = $("previewImg");
   const hint = $("previewHint");
   if (!img || !hint) return;
-  if (img.src.startsWith("blob:")) URL.revokeObjectURL(img.src);
+  revokePreviewUrl(img);
   img.src = bufferToDataUrl(buffer);
   img.style.display = "block";
   hint.style.display = "none";
 }
 
+function showResultPreview(buffer, mime) {
+  const img = $("resultImg");
+  const hint = $("resultHint");
+  if (!img || !hint) return;
+  revokePreviewUrl(img);
+  img.src = bufferToDataUrl(buffer, mime);
+  img.style.display = "block";
+  hint.style.display = "none";
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function request(method, url, responseType = "text", timeoutMs = 10000) {
+  // UXP 没有浏览器里的 XMLHttpRequest，使用 UXP 提供的 Fetch API。
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("请求中转服务超时")), timeoutMs);
+  });
+  const task = (async () => {
+    const res = await fetch(url, { method, cache: "no-store" });
+    const text = responseType === "text" ? await res.text() : "";
+    const data = responseType === "arraybuffer" ? await res.arrayBuffer() : undefined;
+    return {
+      status: res.status,
+      ok: Boolean(res.ok),
+      text,
+      data,
+      contentType: (res.headers && res.headers.get("Content-Type")) || "",
+    };
+  })();
+  try {
+    return await Promise.race([task, timeout]);
+  } catch (err) {
+    throw new Error(`无法连接中转服务: ${(err && err.message) || err}`);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function getJobStatus(jobId) {
+  const res = await request("GET", `${BRIDGE_URL}/job/${encodeURIComponent(jobId)}`, "text", 5000);
+  let body = {};
+  try { body = JSON.parse(res.text || "{}"); } catch (_) {}
+  return { status: res.status, body };
+}
+
+function statusText(job) {
+  if (job.status === "pending") return "中转已接收，等待浏览器扩展领取…";
+  if (job.status === "filled") return "选区已填入浏览器，等待提交…";
+  if (job.status === "waiting_result") return job.message || "浏览器正在等待豆包生成图片…";
+  return job.message || `任务状态: ${job.status}`;
+}
+
+/** 把中转服务保存的成图以“置入嵌入对象”的方式放进当前文档的新图层 */
+async function placeGeneratedImage(buffer, mime, jobId) {
+  const extMap = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "image/avif": "avif",
+  };
+  const ext = extMap[mime] || "png";
+  const tempFolder = await fs.getTemporaryFolder();
+  const tempFile = await tempFolder.createFile(
+    `ps_ai_result_${String(jobId).replace(/[^a-zA-Z0-9_-]/g, "")}.${ext}`,
+    { overwrite: true }
+  );
+  await tempFile.write(buffer, { format: uxp.storage.formats.binary });
+
+  if (!app.documents || app.documents.length === 0) {
+    await app.open(tempFile);
+    return;
+  }
+
+  const token = await fs.createSessionToken(tempFile);
+  await core.executeAsModal(async () => {
+    await action.batchPlay([{
+      _obj: "placeEvent",
+      null: { _path: token, _kind: "local" },
+      freeTransformCenterState: { _enum: "quadCenterState", _value: "QCSAverage" },
+      offset: {
+        _obj: "offset",
+        horizontal: { _unit: "pixelsUnit", _value: 0 },
+        vertical: { _unit: "pixelsUnit", _value: 0 },
+      },
+      _isCommand: true,
+    }], {});
+  }, { commandName: "放入 AI 生成图" });
+}
+
+async function receiveResult(jobId, job) {
+  setStatus("已取回成图信息，正在下载原图…");
+  const res = await request("GET", `${BRIDGE_URL}/result/${encodeURIComponent(jobId)}`, "arraybuffer", 30000);
+  if (res.status !== 200) throw new Error(`下载生成图失败 HTTP ${res.status}`);
+  const buffer = res.data;
+  if (!buffer || !buffer.byteLength) throw new Error("下载到的生成图为空");
+  const mime = (res.contentType || (job.result && job.result.mime) || "image/png").split(";")[0];
+
+  setStatus(`原图已下载 (${(buffer.byteLength / 1024).toFixed(0)} KB)，正在显示预览…`);
+  showResultPreview(buffer, mime);
+  setStatus("预览已显示，正在置入 Photoshop 新图层…");
+  try {
+    await placeGeneratedImage(buffer, mime, jobId);
+    const dims = job.result && job.result.width
+      ? `${job.result.width}×${job.result.height}`
+      : `${(buffer.byteLength / 1024).toFixed(0)} KB`;
+    setStatus(`已取回并放入 Photoshop 新图层 ✓ (${dims})`);
+  } catch (placeErr) {
+    console.warn("置入 Photoshop 失败", placeErr);
+    setStatus(`图片已取回并显示在结果预览，但置入图层失败: ${placeErr.message || placeErr}`, true);
+  }
+}
+
+async function waitForResult(jobId, token, timeoutMs = 10 * 60 * 1000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastShown = "";
+  let networkFailures = 0;
+
+  while (token === receiveToken && Date.now() < deadline) {
+    let result;
+    try {
+      result = await getJobStatus(jobId);
+      networkFailures = 0;
+    } catch (err) {
+      if (token !== receiveToken) return;
+      networkFailures += 1;
+      const reason = (err && err.message) || String(err);
+      if (networkFailures >= 3) {
+        throw new Error(`中转服务连接失败（已重试 ${networkFailures} 次）: ${reason}`);
+      }
+      setStatus(`等待中转服务恢复… (${networkFailures}/3) ${reason}`, true);
+      await delay(1500);
+      continue;
+    }
+
+    if (result.status === 404) {
+      if (lastShown !== "not-found") {
+        lastShown = "not-found";
+        setStatus("中转服务尚未发现任务，检查 bridge/server.js 是否已重启…");
+      }
+      await delay(1200);
+      continue;
+    }
+    if (result.status !== 200 || !result.body.ok) {
+      throw new Error(result.body.error || `查询任务失败 HTTP ${result.status}`);
+    }
+
+    const job = result.body.job;
+    if (job.status === "error" || job.status === "timeout") {
+      throw new Error(job.error || job.message || "浏览器扩展处理失败");
+    }
+
+    if (job.status === "result_ready") {
+      await receiveResult(jobId, job);
+      return;
+    }
+
+    const text = statusText(job);
+    if (text !== lastShown) {
+      lastShown = text;
+      setStatus(text);
+    }
+    await delay(1000);
+  }
+
+  if (token === receiveToken) {
+    setStatus("等待生成图超时（10 分钟），请查看豆包页面或扩展状态", true);
+  }
+}
+
 async function onSend() {
+  if (sending) return;
+  sending = true;
+  const sendBtn = $("sendBtn");
+  const pullBtn = $("pullResultBtn");
+  if (sendBtn) sendBtn.disabled = true;
+  if (pullBtn) pullBtn.disabled = true;
   try {
     const inbox = getInboxFolder();
     setStatus("正在读取选区像素...");
@@ -146,59 +335,87 @@ async function onSend() {
     setStatus("正在写入 inbox...");
 
     const stamp = Date.now();
+    const jobId = `ps_${stamp}`;
+    const token = ++receiveToken;
     const imgRealName = `ps_selection_${stamp}.png`;
     const jsonRealName = `job_${stamp}.json`;
-    const imgTmpName = imgRealName + ".tmp";
-    const jsonTmpName = jsonRealName + ".tmp";
 
-    // 第一步：写入图片临时文件 *.png.tmp
-    const imgTmpEntry = await inbox.createFile(imgTmpName, { overwrite: true });
-    await imgTmpEntry.write(buffer, { format: uxp.storage.formats.binary });
+    // UXP 的 FileEntry 没有 rename()，直接写最终文件。
+    // 顺序很重要：先完整写完图片，最后才创建并写入 JSON 任务描述。
+    const imgEntry = await inbox.createFile(imgRealName, { overwrite: true });
+    await imgEntry.write(buffer, { format: uxp.storage.formats.binary });
 
-    // 第二步：写入json临时文件 *.json.tmp
-    const jobTmpEntry = await inbox.createFile(jsonTmpName, { overwrite: true });
     const jobJson = JSON.stringify({
+      jobId,
       prompt: ($("prompt") && $("prompt").value || "").trim(),
       autoSubmit: Boolean($("autoSubmit") && $("autoSubmit").checked),
-      images: [{ name: "ps_selection.png", file: imgRealName }]
+      images: [{ name: "ps_selection.png", file: imgRealName }],
     });
-    await jobTmpEntry.write(jobJson, { format: uxp.storage.formats.utf8 });
+    // 中转服务会忽略不完整的 JSON 并自动重试，因此不需要重命名。
+    const jobEntry = await inbox.createFile(jsonRealName, { overwrite: true });
+    await jobEntry.write(jobJson, { format: uxp.storage.formats.utf8 });
 
-    // ✅全部写完，原子重命名去掉.tmp后缀，中转服务只会看到完整文件
-    await imgTmpEntry.rename(imgRealName);
-    await jobTmpEntry.rename(jsonRealName);
-
-    setStatus(`已写入 inbox ✓ (${new Date().toLocaleTimeString()})`);
+    setStatus("已发送到中转服务，正在等待扩展领取…");
+    await waitForResult(jobId, token);
   } catch (err) {
     showErr(err);
+  } finally {
+    sending = false;
+    if (sendBtn) sendBtn.disabled = false;
+    if (pullBtn) pullBtn.disabled = false;
+  }
+}
+
+async function onPullLatest() {
+  if (sending) return;
+  sending = true;
+  const sendBtn = $("sendBtn");
+  const pullBtn = $("pullResultBtn");
+  if (sendBtn) sendBtn.disabled = true;
+  if (pullBtn) pullBtn.disabled = true;
+  try {
+    setStatus("正在查询最近一次生成任务…");
+    const res = await request("GET", `${BRIDGE_URL}/latest`, "text", 5000);
+    if (res.status !== 200) throw new Error(`查询最近任务失败 HTTP ${res.status}`);
+    let body = {};
+    try { body = JSON.parse(res.text || "{}"); } catch (_) {}
+    const job = body.job;
+    if (!job) throw new Error("中转服务里还没有任务，请先发送一次选区");
+
+    const token = ++receiveToken;
+    if (job.status === "result_ready") {
+      await receiveResult(job.id, job);
+      return;
+    }
+    if (job.status === "pending" || job.status === "filled" || job.status === "waiting_result") {
+      setStatus(statusText(job));
+      await waitForResult(job.id, token);
+      return;
+    }
+    throw new Error(job.error || job.message || "最近一次任务没有可用结果");
+  } catch (err) {
+    showErr(err);
+  } finally {
+    sending = false;
+    if (sendBtn) sendBtn.disabled = false;
+    if (pullBtn) pullBtn.disabled = false;
   }
 }
 
 document.addEventListener("DOMContentLoaded", () => {
   const pickBtn = $("pickFolderBtn");
   const sendBtn = $("sendBtn");
+  const pullBtn = $("pullResultBtn");
+  const preset = $("presetSelect");
+  const promptEl = $("prompt");
   if (pickBtn) pickBtn.addEventListener("click", pickInboxFolder);
   if (!sendBtn) {
     setStatus("找不到 #sendBtn", true);
     return;
   }
   sendBtn.addEventListener("click", onSend);
+  if (pullBtn) pullBtn.addEventListener("click", onPullLatest);
 
-  document.querySelectorAll(".presets button").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const ta = $("prompt");
-      if (ta) ta.value = btn.getAttribute("data-p") || "";
-    });
-  });
-});
-
-document.addEventListener("DOMContentLoaded", () => {
-  const pickBtn = $("pickFolderBtn");
-  const sendBtn = $("sendBtn");
-  const preset = $("presetSelect");
-  const promptEl = $("prompt");
-  if (pickBtn) pickBtn.addEventListener("click", pickInboxFolder);
-  if (sendBtn) sendBtn.addEventListener("click", onSend);
   if (preset && promptEl) {
     preset.addEventListener("change", () => {
       const v = preset.value;

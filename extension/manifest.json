@@ -3,7 +3,7 @@
   "name": "PS AI Bridge Filler",
   "version": "0.1.0",
   "permissions": ["storage", "tabs", "scripting", "alarms"],
-  "host_permissions": ["http://127.0.0.1:19888/*", "<all_urls>"],
+  "host_permissions": ["http://127.0.0.1:19888/*", "https://*.byteimg.com/*","https://*.aliyuncs.com/*","<all_urls>"],
   "background": {
     "service_worker": "background.js"
   },

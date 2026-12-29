@@ -12,7 +12,7 @@
       font-size: 12px;
       margin: 0;
     }
-    #previewWrap {
+    #previewWrap, #resultPreviewWrap {
       border: 1px dashed #555;
       border-radius: 4px;
       height: 90px;
@@ -23,8 +23,9 @@
       overflow: hidden;
       margin-bottom: 4px;
     }
-    #previewImg { max-width: 100%; max-height: 86px; display: none; }
-    #previewHint { color: #777; font-size: 11px; }
+    #resultPreviewWrap { margin-top: 4px; margin-bottom: 0; }
+    #previewImg, #resultImg { max-width: 100%; max-height: 86px; display: none; }
+    #previewHint, #resultHint { color: #777; font-size: 11px; }
 
     .label {
       color: #bbb;
@@ -92,6 +93,8 @@
       white-space: nowrap;
     }
     #sendBtn:hover { background: #0d66d0; }
+    #pullResultBtn { width: 100%; }
+    button:disabled { opacity: 0.55; cursor: default; }
 
     .check-row {
       display: flex;
@@ -123,6 +126,10 @@
     <span id="previewHint">选区预览将显示在这里</span>
     <img id="previewImg" />
   </div>
+  <div id="resultPreviewWrap">
+    <span id="resultHint">生成结果将显示在这里</span>
+    <img id="resultImg" />
+  </div>
 
   <div class="label">提示词（Prompt）</div>
   <textarea id="prompt" placeholder="输入生图提示词...">Keep product structure accurate, clean studio lighting, high detail</textarea>
@@ -142,13 +149,16 @@
     <button id="sendBtn">发送当前选区到浏览器</button>
   </div>
   <div id="folderPath">尚未选择文件夹</div>
+  <div class="btn-row">
+    <button id="pullResultBtn">取回最近成图（无需重新生成）</button>
+  </div>
 
   <div class="check-row">
     <input type="checkbox" id="autoSubmit" />
     <span>填入后尝试自动提交</span>
   </div>
 
-  <div id="status">就绪</div>
+  <div id="status">就绪 · v1.1.5</div>
 
   <script src="index.js"></script>
 </body>
